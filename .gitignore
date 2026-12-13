@@ -1,0 +1,49 @@
+# ─────────────────────────────────────────────────────────────
+# ESP32-S3 工程集合 · 仓库根忽略规则
+# 各子工程内已有 .gitignore（build/、sdkconfig、sdkconfig.old），
+# 这里做统一兜底，新建工程时不必重复配置。
+# ─────────────────────────────────────────────────────────────
+
+# ── ESP-IDF 构建产物 ──
+build/
+managed_components/
+dependencies.lock
+compile_commands.json
+.flash_args
+flash_args
+
+# ── ESP-IDF 配置（由 sdkconfig.defaults / menuconfig 生成，不入库）──
+sdkconfig
+sdkconfig.old
+sdkconfig.ci
+
+# ── 编译中间文件 ──
+*.o
+*.obj
+*.d
+*.a
+*.elf
+*.map
+*.su
+*.bin
+*.hex
+
+# ── Python / 工具缓存 ──
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ── 本地备份 / 临时文件 ──
+*.bak
+*.bak_*
+*.orig
+*.rej
+*~
+*.tmp
+
+# ── 编辑器 / 系统 ──
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
