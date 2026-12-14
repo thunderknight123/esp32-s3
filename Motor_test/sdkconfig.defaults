@@ -1,0 +1,6 @@
+# Defaults for Motor_test (only applied when sdkconfig is generated).
+#
+# Disable the stdio CRLF translation so that '\n' in printf stays 0x0A.
+# Otherwise every serial frame gets an extra '\r' before the newline, and
+# VOFA+ FireWater may fail to parse the last column of each frame.
+CONFIG_NEWLIB_STDOUT_LINE_ENDING_LF=y

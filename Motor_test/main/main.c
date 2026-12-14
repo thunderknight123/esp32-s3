@@ -51,10 +51,21 @@
 
 /* 编码器计数方向：某个轮子的 rpm 一直显示负数，就把对应符号改成 (-1) */
 #define ENCODER_1_SIGN     (+1)
-#define ENCODER_2_SIGN     (+1)
+#define ENCODER_2_SIGN     (-1)
 
 #define MAX_RUN_MS         20000    /* 超时保护：20 秒还没到目标就强制停 */
 #define START_DELAY_MS     3000     /* 上电倒计时，留出摆车的时间 */
+
+/* ==================== 1.1 串口输出模式 ====================
+ *
+ * 1 = VOFA+ 波形模式：串口**只**输出一帧四列数字，供 FireWater 协议解析
+ *         每帧格式："rpm1,rpm2,duty1,duty2\n"
+ *         帧内不允许出现任何非数字字符，否则 VOFA 解析失败
+ * 0 = 人类可读日志模式：原来的中文日志、自检、总结全部恢复
+ */
+#define VOFA_WAVEFORM_MODE 1
+
+#define LOG_INTERVAL_MS    20       /* 波形刷新周期(ms)：20ms = 50Hz */
 
 /* ==================== 2. 全局状态 ==================== */
 
@@ -66,6 +77,20 @@ static volatile bool    s_aborted    = false;         /* 超时保护已触发 *
 
 static PID_t           s_pid[2];
 static median_filter_t s_filter[2];
+
+static int  s_sat_cycles[2] = {0, 0};        /* 连续饱和的周期数 */
+static bool s_sat_warned[2] = {false, false}; /* 饱和警告是否已打过 */
+
+static int s_neg_cycles[2] = {0, 0};          /* 连续读到负转速的周期数 */
+
+/* 运行状态，作为 VOFA 的第 5 通道输出：
+ *   0 = 正常运行
+ *   1 = 电机1 反转（rpm 为负），已停车
+ *   2 = 电机2 反转（rpm 为负），已停车
+ *   3 = 已到达目标，正常停车
+ *   4 = 超时保护
+ */
+static volatile int s_state = 0;
 
 /* ==================== 3. 工具函数 ==================== */
 
@@ -84,6 +109,7 @@ static void stop_motors(void)
 }
 
 /* 结束时的总结：两轮脉冲差直接反映"直不直" */
+#if !VOFA_WAVEFORM_MODE
 static void print_summary(const char *tag)
 {
     int32_t avg  = (s_total[0] + s_total[1]) / 2;
@@ -96,6 +122,7 @@ static void print_summary(const char *tag)
     printf("[%s] 两轮差 %d 脉冲 = %.1f%%  %s\n",
            tag, (int)diff, (double)pct, (pct < 2.0f) ? "→ 算直" : "→ 跑偏");
 }
+#endif
 
 /* ==================== 4. 速度闭环任务（100Hz） ==================== */
 
@@ -141,15 +168,36 @@ static void speed_task(void *pvParameters)
         if (s_done || s_aborted)
         {
             stop_motors();
+            s_pid[0].output = 0.0f;   /* 让波形里的占空比也归零，而不是停在最后的值 */
+            s_pid[1].output = 0.0f;
             continue;
+        }
+
+        /* 反转保护：rpm 持续为负说明该路反馈符号反了。
+         * 这时闭环会变成正反馈（越转越负 → 误差越大 → 加油门 → 转更快），
+         * 必须在它还小的时候立刻停车，否则会一路冲到 100% 占空比。 */
+        for (int i = 0; i < 2; i++)
+        {
+            if (s_rpm[i] < -5.0f) s_neg_cycles[i]++;
+            else                  s_neg_cycles[i] = 0;
+
+            if (s_state == 0 && s_neg_cycles[i] >= 20)   /* 连续 200ms */
+            {
+                s_state = 1 + i;      /* 1 = 电机1，2 = 电机2 */
+                s_aborted = true;
+                stop_motors();
+            }
         }
 
         /* 超时保护：防止编码器坏掉时电机一直转 */
         if ((now_us - start_us) / 1000 > MAX_RUN_MS)
         {
             s_aborted = true;
+            s_state = 4;
             stop_motors();
+#if !VOFA_WAVEFORM_MODE
             print_summary("TIMEOUT");
+#endif
             continue;
         }
 
@@ -158,23 +206,57 @@ static void speed_task(void *pvParameters)
         float duty2 = pid_calculate(&s_pid[1], TARGET_RPM, s_rpm[1], dt_s);
         apply_duty(duty1, duty2);
 
+        /* 饱和检测：某一路长期顶在 100% 说明它带不动，或该路编码器读数偏低
+         * （闭环把"测到的 60"当成真 60，实际可能只有一半） */
+        for (int i = 0; i < 2; i++)
+        {
+            if (s_pid[i].output >= PID_OUT_MAX - 0.5f) s_sat_cycles[i]++;
+            else                                       s_sat_cycles[i] = 0;
+
+            if (!s_sat_warned[i] && s_sat_cycles[i] >= 100)   /* 100×10ms = 1s */
+            {
+                s_sat_warned[i] = true;
+#if !VOFA_WAVEFORM_MODE
+                printf("\n[WARN] 电机%d 占空比顶到 100%% 超过 1 秒，rpm 只有 %.1f（目标 %.0f）\n",
+                       i + 1, (double)s_rpm[i], (double)TARGET_RPM);
+                printf("[WARN] 常见原因：该轮拖滞 / 供电不足 / 该轮编码器少计数\n");
+#endif
+            }
+        }
+
         /* 到达目标：两轮平均脉冲够数就停 */
         int32_t avg = (s_total[0] + s_total[1]) / 2;
         if (avg >= TARGET_PULSES)
         {
             s_done = true;
+            s_state = 3;
             stop_motors();
+#if !VOFA_WAVEFORM_MODE
             print_summary("ARRIVED");
+#endif
         }
     }
 }
 
-/* ==================== 5. 调试打印任务（2Hz） ==================== */
+/* ==================== 5. 串口输出任务 ==================== */
 
 static void printf_task(void *pvParameters)
 {
     for (;;)
     {
+#if VOFA_WAVEFORM_MODE
+        /* VOFA+ 选 "FireWater" 协议，波特率 115200，五通道顺序固定：
+         *   ch0 = 电机1 转速(rpm)
+         *   ch1 = 电机2 转速(rpm)
+         *   ch2 = 电机1 占空比(0~1)
+         *   ch3 = 电机2 占空比(0~1)
+         *   ch4 = 状态（0 正常 / 1 电机1反转 / 2 电机2反转 / 3 到达 / 4 超时）
+         * 帧内只有数字、逗号、换行 —— 不要加空格/单位/百分号！ */
+        printf("%.1f,%.1f,%.3f,%.3f,%d\n",
+               (double)s_rpm[0], (double)s_rpm[1],
+               (double)s_pid[0].output * 0.01, (double)s_pid[1].output * 0.01,
+               s_state);
+#else
         if (!s_done && !s_aborted)
         {
             printf("[%5.2fs] rpm %6.1f / %6.1f | 脉冲 %5d / %5d | 占空比 %3.0f%% / %3.0f%% | 目标 %d\n",
@@ -184,15 +266,74 @@ static void printf_task(void *pvParameters)
                    (double)s_pid[0].output, (double)s_pid[1].output,
                    (int)TARGET_PULSES);
         }
-        vTaskDelay(pdMS_TO_TICKS(500));
+#endif
+        vTaskDelay(pdMS_TO_TICKS(LOG_INTERVAL_MS));
     }
 }
 
-/* ==================== 6. 入口 ==================== */
+/* ==================== 6. 上电点动自检 ==================== */
+
+/* 分别给两个电机固定占空比点动一下，打印各自的编码器增量。
+ *
+ * 判读方法：
+ *   增量 = 0    → 该轮编码器没计数（查接线/引脚）
+ *   增量 > 0    → 方向和编码器都正常
+ *   增量 < 0    → 看轮子：轮子朝前但读数为负 → 改 ENCODER_x_SIGN 为 (-1)
+ *                        轮子朝后           → 改 MOTOR_x_FORWARD_DIR
+ */
+#define STARTUP_CHECK_ENABLED 0
+#define CHECK_DUTY            0.20f    /* 点动占空比 20% */
+#define CHECK_MS              600      /* 每路点动时长 */
+#define CHECK_GAP_MS          400      /* 两路之间的停顿，让轮子停稳 */
+
+#if STARTUP_CHECK_ENABLED
+static void startup_motor_check(void)
+{
+    printf("\n[CHECK] 电机 1 点动 %.0f%% / %d ms ...\n",
+           (double)(CHECK_DUTY * 100.0f), CHECK_MS);
+    encoder_reset(ENCODER_1);
+    motor_speed_set(MOTOR_1_CHANNEL, CHECK_DUTY);
+    vTaskDelay(pdMS_TO_TICKS(CHECK_MS));
+    int32_t c1 = encoder_get_count(ENCODER_1);   /* 停之前读，避免把滑行算进来 */
+    motor_speed_set(MOTOR_1_CHANNEL, 0.0f);
+    vTaskDelay(pdMS_TO_TICKS(CHECK_GAP_MS));
+
+    printf("[CHECK] 电机 2 点动 %.0f%% / %d ms ...\n",
+           (double)(CHECK_DUTY * 100.0f), CHECK_MS);
+    encoder_reset(ENCODER_2);
+    motor_speed_set(MOTOR_2_CHANNEL, CHECK_DUTY);
+    vTaskDelay(pdMS_TO_TICKS(CHECK_MS));
+    int32_t c2 = encoder_get_count(ENCODER_2);   /* 停之前读，避免把滑行算进来 */
+    motor_speed_set(MOTOR_2_CHANNEL, 0.0f);
+    vTaskDelay(pdMS_TO_TICKS(CHECK_GAP_MS));
+
+    /* 同样占空比下各自的转速：差异大说明两侧机械 / 电气 / 编码器不一致 */
+    float sec     = (float)CHECK_MS / 1000.0f;
+    float rpm1    = (float)c1 * 60.0f / ((float)PULSES_PER_REV * sec);
+    float rpm2    = (float)c2 * 60.0f / ((float)PULSES_PER_REV * sec);
+    float gap     = rpm1 - rpm2;
+    float avg_rpm = (rpm1 + rpm2) / 2.0f;
+    if (gap < 0.0f) gap = -gap;
+    float gap_pct = (avg_rpm > 0.1f) ? (100.0f * gap / avg_rpm) : 0.0f;
+
+    printf("[CHECK] 同一 %.0f%% 占空比：电机1 = %d 脉冲 (%.1f rpm)，电机2 = %d 脉冲 (%.1f rpm)\n",
+           (double)(CHECK_DUTY * 100.0f), (int)c1, (double)rpm1, (int)c2, (double)rpm2);
+    printf("[CHECK] 两轮转速差 %.0f%%\n", (double)gap_pct);
+
+    printf("[CHECK] 编码器增量：电机1 = %d，电机2 = %d\n", (int)c1, (int)c2);
+    printf("[CHECK] 0=不计数  正数=正常  负数=方向或编码器符号要改\n");
+
+    /* 点动走过的路程不算进里程，清掉 */
+    encoder_reset(ENCODER_1);
+    encoder_reset(ENCODER_2);
+}
+#endif
+
+/* ==================== 7. 入口 ==================== */
 
 void app_main(void)
 {
-    /* 6.1 硬件初始化 */
+    /* 7.1 硬件初始化 */
     pwm_init(Motor_1, LEDC_TIMER_1, MOTOR_1_CHANNEL);
     pwm_init(Motor_2, LEDC_TIMER_1, MOTOR_2_CHANNEL);
     IN_init(AIN_1, AIN_2);
@@ -201,33 +342,42 @@ void app_main(void)
     /* 先把两路方向定成"向前"，PWM 保持 0 */
     revolve_set(AIN_1, AIN_2, MOTOR_1_FORWARD_DIR);
     revolve_set(BIN_1, BIN_2, MOTOR_2_FORWARD_DIR);
-    stop_motors();
 
     encoder_init();
 
     for (int i = 0; i < 2; i++)
     {
-        pid_init(&s_pid[i], PID_KP, PID_KI, PID_KD, PID_OUT_MIN, PID_OUT_MAX);
+        pid_init(&s_pid[i], PID_KP, PID_KI, PID_KD, PID_FF_PER_RPM,
+                 PID_OUT_MIN, PID_OUT_MAX);
         median_filter_reset(&s_filter[i]);
     }
 
-    /* 6.2 把这次要跑的目标打出来，方便对照 */
-    printf("\n===== Motor_test：两轮直行 %.0f mm =====\n", (double)TARGET_DISTANCE_MM);
-    printf("轮径 %.1f mm，每转 %d 脉冲 → 目标 %d 脉冲，目标转速 %.0f rpm\n",
+    /* 7.2 把这次要跑的目标打出来，方便对照（波形模式下关闭） */
+#if !VOFA_WAVEFORM_MODE
+    printf("\n===== Motor_test: 两轮直行 %.0f mm =====\n", (double)TARGET_DISTANCE_MM);
+    printf("轮径 %.1f mm, 每转 %d 脉冲 → 目标 %d 脉冲，目标转速 %.0f rpm\n",
            (double)WHEEL_DIAMETER_MM, PULSES_PER_REV,
            (int)TARGET_PULSES, (double)TARGET_RPM);
-    printf("M1 前向=%s，M2 前向=%s（轮子反向就改 mygpio.h）\n",
+    printf("M1 前向=%s, M2 前向=%s (轮子反向就改 mygpio.h) \n",
            (MOTOR_1_FORWARD_DIR == first_direc) ? "first" : "second",
            (MOTOR_2_FORWARD_DIR == first_direc) ? "first" : "second");
+#endif
 
-    /* 6.3 倒计时，留出摆车/架空的时间 */
+    /* 7.3 点动自检：分别转一下两个轮子，看方向和编码器是否正常 */
+#if STARTUP_CHECK_ENABLED
+    startup_motor_check();
+#endif
+
+    /* 7.4 倒计时，留出摆车/架空的时间 */
     for (int i = START_DELAY_MS / 1000; i > 0; i--)
     {
+#if !VOFA_WAVEFORM_MODE
         printf("%d 秒后启动...\n", i);
+#endif
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 
-    /* 6.4 开跑 */
+    /* 7.5 开跑 */
     xTaskCreate(speed_task,  "speed",  4096, NULL, 5, NULL);
     xTaskCreate(printf_task, "printf", 4096, NULL, 4, NULL);
 
