@@ -1,25 +1,27 @@
 /*
  * ============================================================================
- *  Motor_test —— 两轮差速直行 1 米测试
+ *  Motor_test —— 两轮差速：直行 1 米 + 原地转 180°
  * ----------------------------------------------------------------------------
- *  上电 → 倒计时 3 秒 → 两个轮子以相同目标转速闭环前进 ≈1 米 → 滑行停车
+ *  上电 → 倒计时 3 秒 → 两轮闭环直行 1 米 → 停稳 300ms
+ *       → 电机2 反转（电机1 正转）原地转 180° → 滑行停车
  *
  *  控制循环（每 10ms 一轮）：
  *      读两路编码器 → 换算 rpm → 中值滤波 → 各自 PID → 各自占空比
- *      同时累加两轮脉冲，两轮平均值达到目标脉冲数就停
  *
- *  "直"靠两个相互独立的速度环实现：两轮目标 rpm 相同，
- *  负载重的一侧 PID 会自己把占空比推高补回来，不需要主从跟随。
+ *  直行：两轮目标 rpm 相同，累加带符号脉冲，平均到 TARGET_PULSES 停
+ *  旋转：电机2 方向脚翻转，两轮都看 |rpm| 闭环，累加绝对值脉冲，到 TURN_PULSES 停
  *
  *  距离换算：(目标毫米 / 轮周长) × 每转脉冲数
+ *  角度换算：轮距 / 轮径 × 每转脉冲数 × (角度/360)
  *
- *  改距离/轮径/转速看第 1 节；接线与引脚看《工程说明.md》。
+ *  改距离/轮径/轮距/转速看第 1 节；接线与引脚看《工程说明.md》。
  * ============================================================================
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
@@ -53,8 +55,22 @@
 #define ENCODER_1_SIGN     (+1)
 #define ENCODER_2_SIGN     (-1)
 
-#define MAX_RUN_MS         20000    /* 超时保护：20 秒还没到目标就强制停 */
+#define MAX_RUN_MS         20000    /* 超时保护：20 秒还没跑完就强制停 */
 #define START_DELAY_MS     3000     /* 上电倒计时，留出摆车的时间 */
+
+/* ==================== 1.1 原地旋转参数 ==================== */
+
+#define TRACK_WIDTH_MM     106.0f   /* 轮距：两轮中心距；实测后按比例修正 */
+#define TURN_ANGLE_DEG     180.0f   /* 原地旋转角度 */
+
+/* 每个轮子的目标脉冲 = 轮距/轮径 × 每转脉冲数 × 角度/360
+ * （π 被约掉：每轮弧长 = π×轮距×角度/360，除以轮周长 π×轮径） */
+#define TURN_PULSES \
+    ((int32_t)(TRACK_WIDTH_MM / WHEEL_DIAMETER_MM * (float)PULSES_PER_REV \
+               * (TURN_ANGLE_DEG / 360.0f)))
+
+#define ROTATE_RPM         30.0f    /* 旋转时每个轮子的目标转速 */
+#define ROTATE_PAUSE_MS    300      /* 直行停稳后再翻转方向，避免带着惯性反打 */
 
 /* ==================== 1.1 串口输出模式 ====================
  *
@@ -69,11 +85,21 @@
 
 /* ==================== 2. 全局状态 ==================== */
 
-static volatile int32_t s_total[2]   = {0, 0};        /* 两轮累计脉冲 */
-static volatile float   s_rpm[2]     = {0.0f, 0.0f};  /* 两轮实测转速(rpm) */
-static volatile float   s_elapsed_s  = 0.0f;          /* 已运行时间(s) */
-static volatile bool    s_done       = false;         /* 已到达目标 */
-static volatile bool    s_aborted    = false;         /* 超时保护已触发 */
+/* 流程阶段 */
+typedef enum {
+    PHASE_STRAIGHT = 0,   /* 直行 1 米 */
+    PHASE_PAUSE,          /* 停稳，等待翻转方向 */
+    PHASE_ROTATE,         /* 原地旋转 */
+    PHASE_DONE            /* 全部完成 */
+} phase_t;
+
+static volatile int32_t s_total[2]     = {0, 0};        /* 直行累计脉冲（带符号） */
+static volatile int32_t s_rot_total[2] = {0, 0};        /* 旋转累计脉冲（绝对值） */
+static volatile float   s_rpm[2]       = {0.0f, 0.0f};  /* 两轮实测转速(rpm) */
+static volatile float   s_elapsed_s    = 0.0f;          /* 已运行时间(s) */
+static volatile bool    s_aborted      = false;         /* 出故障/超时，已停车 */
+static volatile phase_t s_phase        = PHASE_STRAIGHT;
+static int64_t          s_pause_until_us = 0;
 
 static PID_t           s_pid[2];
 static median_filter_t s_filter[2];
@@ -84,11 +110,12 @@ static bool s_sat_warned[2] = {false, false}; /* 饱和警告是否已打过 */
 static int s_neg_cycles[2] = {0, 0};          /* 连续读到负转速的周期数 */
 
 /* 运行状态，作为 VOFA 的第 5 通道输出：
- *   0 = 正常运行
- *   1 = 电机1 反转（rpm 为负），已停车
- *   2 = 电机2 反转（rpm 为负），已停车
- *   3 = 已到达目标，正常停车
- *   4 = 超时保护
+ *   0 = 直行中（含停稳等待）
+ *   1 = 直行阶段 电机1 rpm 为负（故障），已停车
+ *   2 = 直行阶段 电机2 rpm 为负（故障），已停车
+ *   3 = 原地旋转中
+ *   4 = 全部完成
+ *   5 = 超时保护
  */
 static volatile int s_state = 0;
 
@@ -122,6 +149,14 @@ static void print_summary(const char *tag)
     printf("[%s] 两轮差 %d 脉冲 = %.1f%%  %s\n",
            tag, (int)diff, (double)pct, (pct < 2.0f) ? "→ 算直" : "→ 跑偏");
 }
+
+/* 旋转完成时的总结 */
+static void print_turn_summary(const char *tag)
+{
+    int32_t avg = (s_rot_total[0] + s_rot_total[1]) / 2;
+    printf("\n[%s] 原地旋转完成：M1 = %d 脉冲，M2 = %d 脉冲，平均 %d（目标 %d）\n",
+           tag, (int)s_rot_total[0], (int)s_rot_total[1], (int)avg, (int)TURN_PULSES);
+}
 #endif
 
 /* ==================== 4. 速度闭环任务（100Hz） ==================== */
@@ -154,9 +189,17 @@ static void speed_task(void *pvParameters)
 
         s_elapsed_s = (float)(now_us - start_us) / 1000000.0f;
 
-        /* 累加里程 */
-        s_total[0] += raw1;
-        s_total[1] += raw2;
+        /* 累加里程：直行用带符号值（两轮同向），旋转用绝对值（两轮反向） */
+        if (s_phase == PHASE_ROTATE)
+        {
+            s_rot_total[0] += abs((int)raw1);
+            s_rot_total[1] += abs((int)raw2);
+        }
+        else
+        {
+            s_total[0] += raw1;
+            s_total[1] += raw2;
+        }
 
         /* 换算转速并滤波 */
         s_rpm[0] = median_filter_apply(&s_filter[0],
@@ -164,8 +207,8 @@ static void speed_task(void *pvParameters)
         s_rpm[1] = median_filter_apply(&s_filter[1],
                      (float)raw2 / ((float)PULSES_PER_REV * dt_s) * 60.0f);
 
-        /* 已结束：保持零输出，不再动 */
-        if (s_done || s_aborted)
+        /* 全部结束：保持零输出，不再动 */
+        if (s_phase == PHASE_DONE || s_aborted)
         {
             stop_motors();
             s_pid[0].output = 0.0f;   /* 让波形里的占空比也归零，而不是停在最后的值 */
@@ -173,27 +216,11 @@ static void speed_task(void *pvParameters)
             continue;
         }
 
-        /* 反转保护：rpm 持续为负说明该路反馈符号反了。
-         * 这时闭环会变成正反馈（越转越负 → 误差越大 → 加油门 → 转更快），
-         * 必须在它还小的时候立刻停车，否则会一路冲到 100% 占空比。 */
-        for (int i = 0; i < 2; i++)
-        {
-            if (s_rpm[i] < -5.0f) s_neg_cycles[i]++;
-            else                  s_neg_cycles[i] = 0;
-
-            if (s_state == 0 && s_neg_cycles[i] >= 20)   /* 连续 200ms */
-            {
-                s_state = 1 + i;      /* 1 = 电机1，2 = 电机2 */
-                s_aborted = true;
-                stop_motors();
-            }
-        }
-
-        /* 超时保护：防止编码器坏掉时电机一直转 */
+        /* 超时保护：覆盖直行 + 旋转全程 */
         if ((now_us - start_us) / 1000 > MAX_RUN_MS)
         {
             s_aborted = true;
-            s_state = 4;
+            s_state = 5;
             stop_motors();
 #if !VOFA_WAVEFORM_MODE
             print_summary("TIMEOUT");
@@ -201,39 +228,98 @@ static void speed_task(void *pvParameters)
             continue;
         }
 
-        /* 两轮各自速度闭环，目标 rpm 相同 → 这就是"直走"的来源 */
-        float duty1 = pid_calculate(&s_pid[0], TARGET_RPM, s_rpm[0], dt_s);
-        float duty2 = pid_calculate(&s_pid[1], TARGET_RPM, s_rpm[1], dt_s);
-        apply_duty(duty1, duty2);
-
-        /* 饱和检测：某一路长期顶在 100% 说明它带不动，或该路编码器读数偏低
-         * （闭环把"测到的 60"当成真 60，实际可能只有一半） */
-        for (int i = 0; i < 2; i++)
+        if (s_phase == PHASE_STRAIGHT)
         {
-            if (s_pid[i].output >= PID_OUT_MAX - 0.5f) s_sat_cycles[i]++;
-            else                                       s_sat_cycles[i] = 0;
-
-            if (!s_sat_warned[i] && s_sat_cycles[i] >= 100)   /* 100×10ms = 1s */
+            /* 反转保护：只在直行阶段判断。
+             * 旋转时电机2 本来就反着转，rpm 为负是正常的，不能当成故障。 */
+            for (int i = 0; i < 2; i++)
             {
-                s_sat_warned[i] = true;
+                if (s_rpm[i] < -5.0f) s_neg_cycles[i]++;
+                else                  s_neg_cycles[i] = 0;
+
+                if (s_state == 0 && s_neg_cycles[i] >= 20)   /* 连续 200ms */
+                {
+                    s_state = 1 + i;      /* 1 = 电机1，2 = 电机2 */
+                    s_aborted = true;
+                    stop_motors();
+                }
+            }
+            if (s_aborted) continue;
+
+            /* 两轮各自速度闭环，目标 rpm 相同 → 这就是"直走"的来源 */
+            float duty1 = pid_calculate(&s_pid[0], TARGET_RPM, s_rpm[0], dt_s);
+            float duty2 = pid_calculate(&s_pid[1], TARGET_RPM, s_rpm[1], dt_s);
+            apply_duty(duty1, duty2);
+
+            /* 饱和检测：某一路长期顶在 100% 说明它带不动，或该路编码器读数偏低
+             * （闭环把"测到的 60"当成真 60，实际可能只有一半） */
+            for (int i = 0; i < 2; i++)
+            {
+                if (s_pid[i].output >= PID_OUT_MAX - 0.5f) s_sat_cycles[i]++;
+                else                                       s_sat_cycles[i] = 0;
+
+                if (!s_sat_warned[i] && s_sat_cycles[i] >= 100)   /* 100×10ms = 1s */
+                {
+                    s_sat_warned[i] = true;
 #if !VOFA_WAVEFORM_MODE
-                printf("\n[WARN] 电机%d 占空比顶到 100%% 超过 1 秒，rpm 只有 %.1f（目标 %.0f）\n",
-                       i + 1, (double)s_rpm[i], (double)TARGET_RPM);
-                printf("[WARN] 常见原因：该轮拖滞 / 供电不足 / 该轮编码器少计数\n");
+                    printf("\n[WARN] 电机%d 占空比顶到 100%% 超过 1 秒，rpm 只有 %.1f（目标 %.0f）\n",
+                           i + 1, (double)s_rpm[i], (double)TARGET_RPM);
+                    printf("[WARN] 常见原因：该轮拖滞 / 供电不足 / 该轮编码器少计数\n");
 #endif
+                }
+            }
+
+            /* 到达 1 米 → 停车，进入停稳等待 */
+            int32_t avg = (s_total[0] + s_total[1]) / 2;
+            if (avg >= TARGET_PULSES)
+            {
+                stop_motors();
+#if !VOFA_WAVEFORM_MODE
+                print_summary("ARRIVED");
+#endif
+                s_phase = PHASE_PAUSE;
+                s_pause_until_us = now_us + (int64_t)ROTATE_PAUSE_MS * 1000;
             }
         }
-
-        /* 到达目标：两轮平均脉冲够数就停 */
-        int32_t avg = (s_total[0] + s_total[1]) / 2;
-        if (avg >= TARGET_PULSES)
+        else if (s_phase == PHASE_PAUSE)
         {
-            s_done = true;
-            s_state = 3;
             stop_motors();
+            if (now_us >= s_pause_until_us)
+            {
+                /* 电机2 方向翻成反向；电机1 保持向前 → 原地旋转 */
+                direction_t rev = (MOTOR_2_FORWARD_DIR == first_direc)
+                                ? second_direc : first_direc;
+                revolve_set(BIN_1, BIN_2, rev);
+
+                /* 换了方向、也换了目标转速，控制器和滤波器都重来 */
+                pid_reset(&s_pid[0]);
+                pid_reset(&s_pid[1]);
+                median_filter_reset(&s_filter[0]);
+                median_filter_reset(&s_filter[1]);
+                s_rot_total[0] = 0;
+                s_rot_total[1] = 0;
+
+                s_phase = PHASE_ROTATE;
+                s_state = 3;
+            }
+        }
+        else  /* PHASE_ROTATE */
+        {
+            /* 两轮反向，速度环只看绝对值，目标 ROTATE_RPM */
+            float duty1 = pid_calculate(&s_pid[0], ROTATE_RPM, fabsf(s_rpm[0]), dt_s);
+            float duty2 = pid_calculate(&s_pid[1], ROTATE_RPM, fabsf(s_rpm[1]), dt_s);
+            apply_duty(duty1, duty2);
+
+            int32_t avg = (s_rot_total[0] + s_rot_total[1]) / 2;
+            if (avg >= TURN_PULSES)
+            {
+                stop_motors();
 #if !VOFA_WAVEFORM_MODE
-            print_summary("ARRIVED");
+                print_turn_summary("TURNED");
 #endif
+                s_phase = PHASE_DONE;
+                s_state = 4;
+            }
         }
     }
 }
@@ -250,14 +336,14 @@ static void printf_task(void *pvParameters)
          *   ch1 = 电机2 转速(rpm)
          *   ch2 = 电机1 占空比(0~1)
          *   ch3 = 电机2 占空比(0~1)
-         *   ch4 = 状态（0 正常 / 1 电机1反转 / 2 电机2反转 / 3 到达 / 4 超时）
+         *   ch4 = 状态（0 直行 / 1,2 直行故障 / 3 旋转中 / 4 全部完成 / 5 超时）
          * 帧内只有数字、逗号、换行 —— 不要加空格/单位/百分号！ */
         printf("%.1f,%.1f,%.3f,%.3f,%d\n",
                (double)s_rpm[0], (double)s_rpm[1],
                (double)s_pid[0].output * 0.01, (double)s_pid[1].output * 0.01,
                s_state);
 #else
-        if (!s_done && !s_aborted)
+        if (s_phase != PHASE_DONE && !s_aborted)
         {
             printf("[%5.2fs] rpm %6.1f / %6.1f | 脉冲 %5d / %5d | 占空比 %3.0f%% / %3.0f%% | 目标 %d\n",
                    (double)s_elapsed_s,
@@ -354,10 +440,13 @@ void app_main(void)
 
     /* 7.2 把这次要跑的目标打出来，方便对照（波形模式下关闭） */
 #if !VOFA_WAVEFORM_MODE
-    printf("\n===== Motor_test: 两轮直行 %.0f mm =====\n", (double)TARGET_DISTANCE_MM);
-    printf("轮径 %.1f mm, 每转 %d 脉冲 → 目标 %d 脉冲，目标转速 %.0f rpm\n",
+    printf("\n===== Motor_test: 直行 %.0f mm + 原地转 %.0f 度 =====\n",
+           (double)TARGET_DISTANCE_MM, (double)TURN_ANGLE_DEG);
+    printf("轮径 %.1f mm, 每转 %d 脉冲 → 直行目标 %d 脉冲，目标转速 %.0f rpm\n",
            (double)WHEEL_DIAMETER_MM, PULSES_PER_REV,
            (int)TARGET_PULSES, (double)TARGET_RPM);
+    printf("轮距 %.1f mm → 旋转目标 %d 脉冲/轮，旋转转速 %.0f rpm\n",
+           (double)TRACK_WIDTH_MM, (int)TURN_PULSES, (double)ROTATE_RPM);
     printf("M1 前向=%s, M2 前向=%s (轮子反向就改 mygpio.h) \n",
            (MOTOR_1_FORWARD_DIR == first_direc) ? "first" : "second",
            (MOTOR_2_FORWARD_DIR == first_direc) ? "first" : "second");
