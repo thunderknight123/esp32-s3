@@ -1,0 +1,39 @@
+menu "WiFi OTA (push) Configuration"
+
+    config OTA_WIFI_SSID
+        string "WiFi SSID (2.4 GHz)"
+        default ""
+        help
+            SSID is the name of your 2.4 GHz phone hotspot or router.
+            Fill this in menuconfig; do not hardcode credentials in source.
+
+    config OTA_WIFI_PASSWORD
+        string "WiFi password"
+        default ""
+        help
+            Password for OTA_WIFI_SSID. It is stored in sdkconfig and compiled
+            into the firmware image.
+
+    config OTA_TOKEN
+        string "OTA upload token"
+        default "change-me-ota-token"
+        help
+            Shared secret checked against the X-OTA-Token HTTP header before
+            an OTA upload is accepted. Use letters, digits, '-' and '_' only.
+            Change the default before real use.
+
+    config OTA_HOSTNAME
+        string "Device hostname"
+        default "esp32-ota"
+
+    config OTA_HTTP_PORT
+        int "OTA HTTP port"
+        range 1024 65535
+        default 8080
+
+    config OTA_DISCOVERY_PORT
+        int "UDP discovery port"
+        range 1024 65535
+        default 3232
+
+endmenu

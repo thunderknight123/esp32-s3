@@ -32,6 +32,8 @@
 #include "myencoder.h"
 #include "myfilter.h"
 #include "PID.h"
+#include "led.h"
+#include "wifi_ota.h"
 
 /* ==================== 1. 配置宏 ==================== */
 
@@ -60,7 +62,9 @@
 
 /* ==================== 1.1 原地旋转参数 ==================== */
 
-#define TRACK_WIDTH_MM     106.0f   /* 轮距：两轮中心距；实测后按比例修正 */
+#define TRACK_WIDTH_MM     91.0f    /* 轮距标定值：实测转 180° 会多转 11.7°，
+                                      原 106 按 106×180/191.7 修正，修正后还是不行，我干脆直接一个一个试
+                                      这是含打滑的有效轮距，不必等于实测轮距 */
 #define TURN_ANGLE_DEG     180.0f   /* 原地旋转角度 */
 
 /* 每个轮子的目标脉冲 = 轮距/轮径 × 每转脉冲数 × 角度/360
@@ -357,6 +361,23 @@ static void printf_task(void *pvParameters)
     }
 }
 
+static void Wifistate_task(void *pvParameters)
+{
+
+    for (;;)
+    {
+        if (wifi_ota_is_connected())
+        {
+            led_on();
+        }
+        else
+        {
+            led_toggle();
+        }
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
 /* ==================== 6. 上电点动自检 ==================== */
 
 /* 分别给两个电机固定占空比点动一下，打印各自的编码器增量。
@@ -419,11 +440,14 @@ static void startup_motor_check(void)
 
 void app_main(void)
 {
+    /* 初始化 wifi 以无线烧录 */
+    wifi_ota_start();
     /* 7.1 硬件初始化 */
     pwm_init(Motor_1, LEDC_TIMER_1, MOTOR_1_CHANNEL);
     pwm_init(Motor_2, LEDC_TIMER_1, MOTOR_2_CHANNEL);
     IN_init(AIN_1, AIN_2);
     IN_init(BIN_1, BIN_2);
+    led_init();                                       // wifi 状态灯：连接状态为闪烁；连上则常亮
 
     /* 先把两路方向定成"向前"，PWM 保持 0 */
     revolve_set(AIN_1, AIN_2, MOTOR_1_FORWARD_DIR);
@@ -469,6 +493,7 @@ void app_main(void)
     /* 7.5 开跑 */
     xTaskCreate(speed_task,  "speed",  4096, NULL, 5, NULL);
     xTaskCreate(printf_task, "printf", 4096, NULL, 4, NULL);
+    xTaskCreate(Wifistate_task, "Wifistate", 4096, NULL, 3, NULL);
 
     /* app_main 返回后会被删除，保留空转循环喂看门狗 */
     while (1)
