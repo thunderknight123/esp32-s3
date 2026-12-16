@@ -62,7 +62,7 @@
 
 /* ==================== 1.1 原地旋转参数 ==================== */
 
-#define TRACK_WIDTH_MM     91.0f    /* 轮距标定值：实测转 180° 会多转 11.7°，
+#define TRACK_WIDTH_MM     94.9f    /* 轮距标定值：实测转 180° 会多转 11.7°，
                                       原 106 按 106×180/191.7 修正，修正后还是不行，我干脆直接一个一个试
                                       这是含打滑的有效轮距，不必等于实测轮距 */
 #define TURN_ANGLE_DEG     180.0f   /* 原地旋转角度 */
@@ -361,22 +361,6 @@ static void printf_task(void *pvParameters)
     }
 }
 
-static void Wifistate_task(void *pvParameters)
-{
-
-    for (;;)
-    {
-        if (wifi_ota_is_connected())
-        {
-            led_on();
-        }
-        else
-        {
-            led_toggle();
-        }
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-}
 
 /* ==================== 6. 上电点动自检 ==================== */
 
@@ -493,7 +477,6 @@ void app_main(void)
     /* 7.5 开跑 */
     xTaskCreate(speed_task,  "speed",  4096, NULL, 5, NULL);
     xTaskCreate(printf_task, "printf", 4096, NULL, 4, NULL);
-    xTaskCreate(Wifistate_task, "Wifistate", 4096, NULL, 3, NULL);
 
     /* app_main 返回后会被删除，保留空转循环喂看门狗 */
     while (1)

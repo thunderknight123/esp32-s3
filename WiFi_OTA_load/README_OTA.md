@@ -1,4 +1,4 @@
-# WiFiOTA_load
+# WiFiOTA_load ：OTA意为 Over The Air，直译为“通过空气”，即通过无线网络升级
 
 ESP32-S3 的 WiFi OTA（push）示例：在 VS Code 里编译，然后把
 `build/WiFiOTA_load.bin` 通过局域网直接上传给设备。设备带
