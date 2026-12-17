@@ -1,12 +1,14 @@
 # Single-component layout: LED and WiFi_OTA are source subdirectories of this
 # ESP-IDF component, not separate components.
 set(src_dirs
+        HC05
         Motor
         LED
         WiFi_OTA
     )
 
 set(include_dirs
+        HC05
         Motor
         LED
         WiFi_OTA

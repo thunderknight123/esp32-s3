@@ -24,6 +24,8 @@
 #include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/queue.h"
+#include "driver/uart.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "esp_timer.h"
@@ -34,6 +36,8 @@
 #include "PID.h"
 #include "led.h"
 #include "wifi_ota.h"
+#include "hc05.h"
+
 
 /* ==================== 1. 配置宏 ==================== */
 
@@ -46,12 +50,13 @@
 #define PULSES_PER_REV     (ENCODER_PPR * 2 * GEAR_RATIO)
 
 #define PI_F               3.14159265f
-#define WHEEL_DIAMETER_MM  65.0f    /* 轮子直径；实测后按比例修正 */
-#define TARGET_DISTANCE_MM 1000.0f  /* 目标前进距离 */
+#define WHEEL_DIAMETER_MM  63.7f      /* 轮子直径；实测后按比例修正 */
+#define WHEEL_CIRCUMFERENCE_MM 200.0f /* 轮子周长，约等于 200mm */
+#define TARGET_DISTANCE_MM 1000.0f    /* 目标前进距离 */
 
 /* 目标脉冲 = 距离 / 轮周长 × 每转脉冲数 */
 #define TARGET_PULSES \
-    ((int32_t)(TARGET_DISTANCE_MM * (float)PULSES_PER_REV / (PI_F * WHEEL_DIAMETER_MM)))
+    ((int32_t)(TARGET_DISTANCE_MM * (float)PULSES_PER_REV / (WHEEL_CIRCUMFERENCE_MM)))
 
 /* 编码器计数方向：某个轮子的 rpm 一直显示负数，就把对应符号改成 (-1) */
 #define ENCODER_1_SIGN     (+1)
@@ -62,7 +67,7 @@
 
 /* ==================== 1.1 原地旋转参数 ==================== */
 
-#define TRACK_WIDTH_MM     94.9f    /* 轮距标定值：实测转 180° 会多转 11.7°，
+#define TRACK_WIDTH_MM     106.0f    /* 轮距标定值：实测转 180° 会多转 11.7°，
                                       原 106 按 106×180/191.7 修正，修正后还是不行，我干脆直接一个一个试
                                       这是含打滑的有效轮距，不必等于实测轮距 */
 #define TURN_ANGLE_DEG     180.0f   /* 原地旋转角度 */
@@ -89,7 +94,7 @@
 
 /* ==================== 2. 全局状态 ==================== */
 
-/* 流程阶段 */
+/* 状态机：流程阶段 */
 typedef enum {
     PHASE_STRAIGHT = 0,   /* 直行 1 米 */
     PHASE_PAUSE,          /* 停稳，等待翻转方向 */
@@ -191,9 +196,10 @@ static void speed_task(void *pvParameters)
         if (dt_s <= 0.0f) continue;              /* 时间未前进，跳过 */
         if (first) { first = false; start_us = now_us; continue; }
 
+        /* 时间过了多久*/
         s_elapsed_s = (float)(now_us - start_us) / 1000000.0f;
 
-        /* 累加里程：直行用带符号值（两轮同向），旋转用绝对值（两轮反向） */
+        /* 累加里程：直行用带符号值（两轮同向），旋转用绝对值（两轮反向），abs是取绝对值 */
         if (s_phase == PHASE_ROTATE)
         {
             s_rot_total[0] += abs((int)raw1);
@@ -220,17 +226,17 @@ static void speed_task(void *pvParameters)
             continue;
         }
 
-        /* 超时保护：覆盖直行 + 旋转全程 */
-        if ((now_us - start_us) / 1000 > MAX_RUN_MS)
-        {
-            s_aborted = true;
-            s_state = 5;
-            stop_motors();
-#if !VOFA_WAVEFORM_MODE
-            print_summary("TIMEOUT");
-#endif
-            continue;
-        }
+//         /* 超时保护：覆盖直行 + 旋转全程 */
+//         if ((now_us - start_us) / 1000 > MAX_RUN_MS)
+//         {
+//             s_aborted = true;
+//             s_state = 5;
+//             stop_motors();
+// #if !VOFA_WAVEFORM_MODE
+//             print_summary("TIMEOUT");
+// #endif
+//             continue;
+//         }
 
         if (s_phase == PHASE_STRAIGHT)
         {
@@ -291,8 +297,8 @@ static void speed_task(void *pvParameters)
             if (now_us >= s_pause_until_us)
             {
                 /* 电机2 方向翻成反向；电机1 保持向前 → 原地旋转 */
-                direction_t rev = (MOTOR_2_FORWARD_DIR == first_direc)
-                                ? second_direc : first_direc;
+                direction_t rev = (MOTOR_2_FORWARD_DIR == first_direc)  ? second_direc : first_direc;
+                                
                 revolve_set(BIN_1, BIN_2, rev);
 
                 /* 换了方向、也换了目标转速，控制器和滤波器都重来 */
@@ -361,6 +367,63 @@ static void printf_task(void *pvParameters)
     }
 }
 
+/* ==================== 6. 接收HC05数据任务 ==================== */
+static void hc05_rx_task(void *pvParameters)
+{
+    uint8_t buf[64];          // 一次最多从 UART 读 64 个字节
+    uart_event_t event;       // 用来保存“发生了什么事件”
+    size_t line_len = 0;      // 当前这一行已经攒了多少字节
+    bool overflow = false;    // 当前这一行是否已经超长
+    bool head = false;        // 是否检测到包头
+
+    for (;;)
+    {
+        // 1. 等待事件；没有事件就睡眠，不占 CPU
+        xQueueReceive(s_uart_evt_queue, &event, portMAX_DELAY);
+
+        if (event.type == UART_DATA) 
+        {
+            // 2. 只要缓冲区里还有数据，就分批读出来
+            //uart_get_buffered_data_len 用来获取 UART 驱动的接收（RX）环形缓冲区里目前有多少字节已经收到，但还没有被你的程序读走
+            size_t buffered = 0;
+            while (uart_get_buffered_data_len(HC05_UART_NUM, &buffered) == ESP_OK && buffered > 0)  
+            {
+                uint32_t length = (buffered > sizeof(buf) ? sizeof(buf) : buffered);
+                int len = hc05_read(buf, length);
+                                
+                // 3. 检测到包头后，一个字节一个字节交给处理函数，没有超长就把字节存进s_line数组，检测到/n就发送s_line数组的内容
+                // 但是注意，串口是字节流，一个字节一个字节收发的，所以一个完整的数据可能会被分割在多个帧里面
+                for (int i = 0; i < len; i++) 
+                {
+                    if (!head)
+                    {
+                        if (buf[i] == 'F')
+                        {
+                            head = true;
+                        }
+                        continue;
+                    }
+                    else if (head)
+                    {
+                        hc05_handle_byte((char)buf[i], &line_len, &overflow);
+                        if (buf[i] == '\n')
+                        {
+                            head = false;
+                        }
+                    }
+                }
+            }
+        } 
+        else if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL)
+        {
+            // 4. 数据太多导致溢出：清空输入，重新开始攒行
+            uart_flush_input(HC05_UART_NUM);
+            xQueueReset(s_uart_evt_queue);
+            line_len = 0;
+            overflow = false;
+        }
+    }
+}
 
 /* ==================== 6. 上电点动自检 ==================== */
 
@@ -439,6 +502,9 @@ void app_main(void)
 
     encoder_init();
 
+    hc05_init();
+
+    /* 初始化两个Motor的各自的 PID 参数 */
     for (int i = 0; i < 2; i++)
     {
         pid_init(&s_pid[i], PID_KP, PID_KI, PID_KD, PID_FF_PER_RPM,
@@ -476,6 +542,7 @@ void app_main(void)
 
     /* 7.5 开跑 */
     xTaskCreate(speed_task,  "speed",  4096, NULL, 5, NULL);
+    xTaskCreate(hc05_rx_task, "hc05", 4096, NULL, 5, NULL);
     xTaskCreate(printf_task, "printf", 4096, NULL, 4, NULL);
 
     /* app_main 返回后会被删除，保留空转循环喂看门狗 */
