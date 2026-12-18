@@ -37,3 +37,14 @@ menu "WiFi OTA (push) Configuration"
         default 3232
 
 endmenu
+
+menu "ICM-20948 Settings"
+
+    config ICM_20948_USE_DMP
+        bool "Enable ICM-20948 DMP support"
+        default y
+        help
+            Compile the ICM-20948 DMP firmware loader and DMP APIs.
+            Required for reading quaternions from the on-chip DMP.
+
+endmenu

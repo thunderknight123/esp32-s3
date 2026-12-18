@@ -1,11 +1,15 @@
 # Single-component layout: LED and WiFi_OTA are source subdirectories of this
 # ESP-IDF component, not separate components.
 set(src_dirs
+        ICM20948
+        HC05
         LED
         WiFi_OTA
     )
 
 set(include_dirs
+        ICM20948
+        HC05
         LED
         WiFi_OTA
     )
