@@ -6,10 +6,10 @@
 
 /* ==================== 编码器引脚 ==================== */
 
-#define E1A GPIO_NUM_41   /* 电机 1 编码器 A 相 */
-#define E1B GPIO_NUM_40   /* 电机 1 编码器 B 相 */
-#define E2A GPIO_NUM_39   /* 电机 2 编码器 A 相 */
-#define E2B GPIO_NUM_38   /* 电机 2 编码器 B 相 */
+#define E1A GPIO_NUM_11   /* 电机 1 编码器 A 相 */
+#define E1B GPIO_NUM_12   /* 电机 1 编码器 B 相 */
+#define E2A GPIO_NUM_13   /* 电机 2 编码器 A 相 */
+#define E2B GPIO_NUM_14   /* 电机 2 编码器 B 相 */
 
 /* ==================== 对外接口 ==================== */
 

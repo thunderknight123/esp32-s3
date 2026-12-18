@@ -67,7 +67,7 @@
 
 /* ==================== 1.1 原地旋转参数 ==================== */
 
-#define TRACK_WIDTH_MM     106.0f    /* 轮距标定值：实测转 180° 会多转 11.7°，
+#define TRACK_WIDTH_MM     98.0f    /* 轮距标定值：实测转 180° 会多转 11.7°，
                                       原 106 按 106×180/191.7 修正，修正后还是不行，我干脆直接一个一个试
                                       这是含打滑的有效轮距，不必等于实测轮距 */
 #define TURN_ANGLE_DEG     180.0f   /* 原地旋转角度 */
@@ -94,26 +94,27 @@
 
 /* ==================== 2. 全局状态 ==================== */
 
-/* 状态机：流程阶段 */
-typedef enum {
-    PHASE_STRAIGHT = 0,   /* 直行 1 米 */
-    PHASE_PAUSE,          /* 停稳，等待翻转方向 */
-    PHASE_ROTATE,         /* 原地旋转 */
-    PHASE_DONE            /* 全部完成 */
-} phase_t;
+// /* 状态机：流程阶段 */
+// typedef enum {
+//     PHASE_STRAIGHT = 0,   /* 直行 1 米 */
+//     PHASE_PAUSE,          /* 停稳，等待翻转方向 */
+//     PHASE_ROTATE,         /* 原地旋转 */
+//     PHASE_DONE            /* 全部完成 */
+// } phase_t;
 
 static volatile int32_t s_total[2]     = {0, 0};        /* 直行累计脉冲（带符号） */
 static volatile int32_t s_rot_total[2] = {0, 0};        /* 旋转累计脉冲（绝对值） */
 static volatile float   s_rpm[2]       = {0.0f, 0.0f};  /* 两轮实测转速(rpm) */
 static volatile float   s_elapsed_s    = 0.0f;          /* 已运行时间(s) */
 static volatile bool    s_aborted      = false;         /* 出故障/超时，已停车 */
-static volatile phase_t s_phase        = PHASE_STRAIGHT;
+static volatile bool s_rotate_started = false;
+static volatile phase_t s_phase        = PHASE_PAUSE;
 static int64_t          s_pause_until_us = 0;
 
 static PID_t           s_pid[2];
 static median_filter_t s_filter[2];
 
-static int  s_sat_cycles[2] = {0, 0};        /* 连续饱和的周期数 */
+static int  s_sat_cycles[2] = {0, 0};         /* 连续饱和的周期数 */
 static bool s_sat_warned[2] = {false, false}; /* 饱和警告是否已打过 */
 
 static int s_neg_cycles[2] = {0, 0};          /* 连续读到负转速的周期数 */
@@ -240,21 +241,27 @@ static void speed_task(void *pvParameters)
 
         if (s_phase == PHASE_STRAIGHT)
         {
+            // 直行时，两轮同向
+            revolve_set(AIN_1, AIN_2, MOTOR_1_FORWARD_DIR);
+            revolve_set(BIN_1, BIN_2, MOTOR_2_FORWARD_DIR);
+
             /* 反转保护：只在直行阶段判断。
              * 旋转时电机2 本来就反着转，rpm 为负是正常的，不能当成故障。 */
             for (int i = 0; i < 2; i++)
             {
-                if (s_rpm[i] < -5.0f) s_neg_cycles[i]++;
-                else                  s_neg_cycles[i] = 0;
+                if (s_rpm[i] < -5.0f) 
+                    s_neg_cycles[i]++;
+                else
+                    s_neg_cycles[i] = 0;
 
                 if (s_state == 0 && s_neg_cycles[i] >= 20)   /* 连续 200ms */
                 {
                     s_state = 1 + i;      /* 1 = 电机1，2 = 电机2 */
-                    s_aborted = true;
+                    //s_aborted = true;
                     stop_motors();
                 }
             }
-            if (s_aborted) continue;
+            //if (s_aborted) continue;
 
             /* 两轮各自速度闭环，目标 rpm 相同 → 这就是"直走"的来源 */
             float duty1 = pid_calculate(&s_pid[0], TARGET_RPM, s_rpm[0], dt_s);
@@ -265,8 +272,10 @@ static void speed_task(void *pvParameters)
              * （闭环把"测到的 60"当成真 60，实际可能只有一半） */
             for (int i = 0; i < 2; i++)
             {
-                if (s_pid[i].output >= PID_OUT_MAX - 0.5f) s_sat_cycles[i]++;
-                else                                       s_sat_cycles[i] = 0;
+                if (s_pid[i].output >= PID_OUT_MAX - 0.5f) 
+                    s_sat_cycles[i]++;
+                else
+                    s_sat_cycles[i] = 0;
 
                 if (!s_sat_warned[i] && s_sat_cycles[i] >= 100)   /* 100×10ms = 1s */
                 {
@@ -288,37 +297,61 @@ static void speed_task(void *pvParameters)
                 print_summary("ARRIVED");
 #endif
                 s_phase = PHASE_PAUSE;
-                s_pause_until_us = now_us + (int64_t)ROTATE_PAUSE_MS * 1000;
+                //s_pause_until_us = now_us + (int64_t)ROTATE_PAUSE_MS * 1000;
+
+                s_total[0] = 0;
+                s_total[1] = 0;
             }
         }
         else if (s_phase == PHASE_PAUSE)
         {
             stop_motors();
-            if (now_us >= s_pause_until_us)
+            // if (now_us >= s_pause_until_us)
+            // {
+            //     /* 电机2 方向翻成反向；电机1 保持向前 → 原地旋转 */
+            //     direction_t rev = (MOTOR_2_FORWARD_DIR == first_direc)  ? second_direc : first_direc;
+                                
+            //     revolve_set(BIN_1, BIN_2, rev);
+
+            //     /* 换了方向、也换了目标转速，控制器和滤波器都重来 */
+            //     pid_reset(&s_pid[0]);
+            //     pid_reset(&s_pid[1]);
+            //     median_filter_reset(&s_filter[0]);
+            //     median_filter_reset(&s_filter[1]);
+            //     s_rot_total[0] = 0;
+            //     s_rot_total[1] = 0;
+
+            //     s_phase = PHASE_ROTATE;
+            //     s_state = 3;
+            // }
+        }
+        else  if (s_phase == PHASE_ROTATE)  /* PHASE_ROTATE */
+        {
+            if (!s_rotate_started)
             {
+                s_rotate_started = true;
+
                 /* 电机2 方向翻成反向；电机1 保持向前 → 原地旋转 */
                 direction_t rev = (MOTOR_2_FORWARD_DIR == first_direc)  ? second_direc : first_direc;
                                 
                 revolve_set(BIN_1, BIN_2, rev);
 
-                /* 换了方向、也换了目标转速，控制器和滤波器都重来 */
+                /* 换了方向、也换了目标转速，控制器和滤波器都重来，但是注意：不能在旋转中重置，也就是不能不能跟着100hz的循环重置 */
                 pid_reset(&s_pid[0]);
                 pid_reset(&s_pid[1]);
                 median_filter_reset(&s_filter[0]);
                 median_filter_reset(&s_filter[1]);
                 s_rot_total[0] = 0;
                 s_rot_total[1] = 0;
-
-                s_phase = PHASE_ROTATE;
                 s_state = 3;
+                
+                s_rotate_started = true;
             }
-        }
-        else  /* PHASE_ROTATE */
-        {
+
             /* 两轮反向，速度环只看绝对值，目标 ROTATE_RPM */
             float duty1 = pid_calculate(&s_pid[0], ROTATE_RPM, fabsf(s_rpm[0]), dt_s);
             float duty2 = pid_calculate(&s_pid[1], ROTATE_RPM, fabsf(s_rpm[1]), dt_s);
-            apply_duty(duty1, duty2);
+            apply_duty(duty1, duty2);  
 
             int32_t avg = (s_rot_total[0] + s_rot_total[1]) / 2;
             if (avg >= TURN_PULSES)
@@ -327,8 +360,13 @@ static void speed_task(void *pvParameters)
 #if !VOFA_WAVEFORM_MODE
                 print_turn_summary("TURNED");
 #endif
-                s_phase = PHASE_DONE;
+                s_phase = PHASE_PAUSE;
                 s_state = 4;
+
+                s_rot_total[0] = 0;
+                s_rot_total[1] = 0;
+
+                s_rotate_started = false;
             }
         }
     }
@@ -405,7 +443,10 @@ static void hc05_rx_task(void *pvParameters)
                     }
                     else if (head)
                     {
-                        hc05_handle_byte((char)buf[i], &line_len, &overflow);
+                        hc05_handle_byte((char)buf[i], &line_len, &overflow, &s_phase);
+
+                        //检查发过来的数据是不是指令，是就改变状态机
+                        
                         if (buf[i] == '\n')
                         {
                             head = false;

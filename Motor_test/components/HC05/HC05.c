@@ -1,4 +1,5 @@
 #include <stdbool.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -7,6 +8,7 @@
 #include "esp_log.h"
 #include "esp_err.h"
 #include "HC05.h"
+#include "PID.h"
 
 QueueHandle_t s_uart_evt_queue = NULL;
 char str_line[HC05_LINE_MAX + 1];      // 用于存储接收的每一行数据，大小能有多大由你设置的HC05_RX_BUF_SIZE决定
@@ -47,7 +49,7 @@ int hc05_read(uint8_t *buf, size_t len)
 }
 
 // 处理一个字节：第二个参数line_len是指向 当前这一行已经处理的字节数 + 1 的指针
-void hc05_handle_byte(char c, size_t *line_len, bool *overflow)
+void hc05_handle_byte(char c, size_t *line_len, bool *overflow, volatile phase_t *phase)
 {
     static const char err_line[] = "ERR:LINE_TOO_LONG\r\n";
 
@@ -71,6 +73,20 @@ void hc05_handle_byte(char c, size_t *line_len, bool *overflow)
             // 把这一行原样发回去，再补 \r\n
             hc05_write(str_line, *line_len);
             hc05_write("\r\n", 2);
+
+            // 检查发过来的是不是指令，是就改变状态机状态
+            if (strncmp(str_line, "straight", 8) == 0)
+            {
+                *phase = PHASE_STRAIGHT;
+            }
+            else if (strncmp(str_line, "pause", 5) == 0)
+            {
+                *phase = PHASE_PAUSE;
+            }
+            else if (strncmp(str_line, "rotate", 6) == 0)
+            {
+                *phase = PHASE_ROTATE;
+            }
         }
 
         // 一行结束，计数清零
